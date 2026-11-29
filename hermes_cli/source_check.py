@@ -80,7 +80,8 @@ def _guard_probe_run(argv, *, timeout: float, cwd=None, env=None):
     from hermes_cli._subprocess_compat import bounded_probe_run
 
     try:
-        result = bounded_probe_run(argv, timeout=timeout, cwd=cwd, env=env)
+        # A startup caller can exit before the probe budget expires. Keep its Git group owned.
+        result = bounded_probe_run(argv, timeout=timeout, cwd=cwd, env=env, owned=True)
     except (OSError, subprocess.SubprocessError):
         return None
     return None if result is None else result.returncode

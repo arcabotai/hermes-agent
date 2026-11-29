@@ -15,14 +15,18 @@ Treated as a set with one 20 s timeout each, those probes outlived the 30 s Desk
 What the probes cannot answer inside the budget stays *unknown*, which the guard already treats as
 "never a reason to refuse"; the caller then falls through to the GitHub verdict it already consults.
 """
+import subprocess
 import sys
 import textwrap
 import time
+from contextlib import suppress
 
+import psutil
 import pytest
 
 from hermes_cli import source_check as sc
 from hermes_cli import update_downgrade_guard as guard
+from tests.waiting import wait_until
 
 
 @pytest.fixture
@@ -203,6 +207,73 @@ def test_a_grandchild_holding_the_pipes_cannot_outlive_the_timeout(tmp_path):
     elapsed = time.monotonic() - start
     assert code is None
     assert elapsed < 8, f"a 0.5 s probe took {elapsed:.1f}s with a pipe-holding descendant"
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.live_system_guard_bypass  # cleans up only the fixture processes, even when orphaned
+def test_inflight_guard_probe_trees_die_with_their_caller(tmp_path):
+    probe = tmp_path / "probe.py"
+    probe.write_text(textwrap.dedent("""\
+        import os, subprocess, sys
+        from pathlib import Path
+        from threading import Event
+
+        ready = Path(sys.argv[1])
+        helper = subprocess.Popen([sys.executable, "-c", "from threading import Event; Event().wait(30)"])
+        pending = ready.with_suffix(".pending")
+        pending.write_text(f"{os.getpid()} {helper.pid}", encoding="utf-8")
+        pending.replace(ready)
+        Event().wait(30)
+    """), encoding="utf-8")
+    caller = textwrap.dedent("""\
+        import subprocess, sys
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+        from hermes_cli.source_check import _guard_probe_run
+
+        real_communicate = subprocess.Popen.communicate
+
+        def mark_waiting(proc, *args, **kwargs):
+            if proc.args[:2] == [sys.executable, sys.argv[1]]:
+                Path(proc.args[2]).with_suffix(".waiting").touch()
+            return real_communicate(proc, *args, **kwargs)
+
+        subprocess.Popen.communicate = mark_waiting
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for ready in sys.argv[2:]:
+                pool.submit(_guard_probe_run, [sys.executable, sys.argv[1], ready], timeout=25)
+    """)
+    receipts = [tmp_path / "first.ready", tmp_path / "second.ready"]
+    owner = subprocess.Popen([sys.executable, "-c", caller, str(probe), *map(str, receipts)])
+    processes = []
+
+    def alive(proc):
+        with suppress(psutil.NoSuchProcess):
+            return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+        return False
+
+    try:
+        for ready in receipts:
+            wait_until(ready.is_file, timeout=8, what=f"probe and helper to start: {ready.name}")
+            processes.extend(psutil.Process(int(pid)) for pid in ready.read_text(encoding="utf-8").split())
+        # Wait for the caller to enter communicate(), after the runner has registered the group.
+        for ready in receipts:
+            wait_until(ready.with_suffix(".waiting").is_file, timeout=8,
+                       what=f"caller to wait on probe: {ready.name}")
+        assert all(alive(proc) for proc in processes)
+        # Nothing in the caller can run cleanup; its own probe timeouts are still far away.
+        owner.kill()
+        owner.wait(timeout=5)
+        wait_until(lambda: not any(map(alive, processes)), timeout=4,
+                   what="all probe and helper processes to stop after caller death")
+    finally:
+        for proc in processes:
+            if alive(proc):
+                with suppress(psutil.NoSuchProcess):
+                    proc.kill()
+        if owner.poll() is None:
+            # Let the ordinary timeout clean up any probe we did not identify.
+            owner.wait(timeout=30)
 
 
 def test_an_unusable_git_is_unknown_not_a_crash(tmp_path):
