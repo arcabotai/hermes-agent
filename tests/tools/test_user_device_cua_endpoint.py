@@ -80,3 +80,26 @@ def test_windows_capture_and_click_share_one_pipe():
 def test_backend_defaults_to_a_unix_socket():
     session = device.DeviceCuaBackend(Mock, "/tmp")._session
     assert shlex.split(session._driver("status"))[-1].endswith(".sock")
+
+
+def test_macos_device_daemon_launches_from_the_signed_driver_app(monkeypatch):
+    route = SimpleNamespace(descriptor={"os": "macos", "temp_dir": "/private/tmp"})
+    monkeypatch.setattr(device, "env_route_for_task", lambda _: route)
+
+    script = device.device_backend("test-device", "standard")._session._watched_serve()
+
+    assert "/usr/bin/codesign -dv" in script
+    assert "Identifier=com.trycua.driver" in script
+    assert "/usr/bin/open -n -g -a" in script
+    assert "CuaDriver.app" in script
+    assert "--pid-file" in script
+
+
+def test_linux_device_daemon_stays_a_direct_child(monkeypatch):
+    route = SimpleNamespace(descriptor={"os": "linux", "temp_dir": "/tmp"})
+    monkeypatch.setattr(device, "env_route_for_task", lambda _: route)
+
+    script = device.device_backend("test-device", "standard")._session._watched_serve()
+
+    assert "/usr/bin/open" not in script
+    assert "cua-driver serve" in script

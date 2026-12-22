@@ -31,7 +31,9 @@ from typing import Any, Callable
 
 from terminal_backends.environment import FileFetchError
 from tools.computer_use.cua_backend import CuaDriverBackend
+from tools.computer_use.cua_backend_daemon import CUA_DRIVER_TEAM_IDS
 from tools.computer_use.cua_backend_session import _NO_JSON, _AsyncBridge, _CuaDriverSession, _cli_result, cli_json
+from tools.computer_use.permissions import CUA_DRIVER_BUNDLE_ID
 from tools.builtin.files.tool import _get_file_ops
 from tools.user_device.binding import env_route_for_task
 
@@ -56,10 +58,11 @@ class _DeviceCuaSession(_CuaDriverSession):
     """``_CuaDriverSession``'s surface over the user's computer's shell (see the module docstring)."""
 
     def __init__(self, env_for_call: Callable[[], Any], temp_dir: str, permission_mode: str,
-                 *, windows: bool = False) -> None:
+                 *, windows: bool = False, macos: bool = False) -> None:
         super().__init__(bridge=_AsyncBridge())  # never started: this transport is the device's shell
         self._env_for_call = env_for_call
         self._windows = windows
+        self._macos = macos
         self._permission_mode = permission_mode
         self._temp_dir = temp_dir.rstrip("/") or "/tmp"  # no-tmp: ok — the user's computer's temp dir
         # A Unix socket path is capped near 104 bytes (SUN_LEN): a deep temp dir falls back to /tmp.
@@ -82,10 +85,52 @@ class _DeviceCuaSession(_CuaDriverSession):
         """The daemon, under a watchdog that stops it once no call touched its heartbeat for
         ``_IDLE_EXIT_MIN`` minutes: nothing on this side can reach it after the app quits, the chat's
         grant ended or the gateway went away, so it must not outlive its use on the user's computer."""
+        if self._macos:
+            return self._macos_watched_serve()
         serve = self._driver("serve", "--no-permissions-gate", "--permission-mode", self._permission_mode)
         return (f"{serve} & d=$!; while kill -0 $d 2>/dev/null; do sleep 30; "
                 f"if [ ! -e {self._heartbeat} ] || [ -n \"$(find {self._heartbeat} -mmin +{_IDLE_EXIT_MIN} 2>/dev/null)\" ]; "
                 f"then {self._driver('stop')} >/dev/null 2>&1; kill $d 2>/dev/null; fi; done; rm -f {self._heartbeat}")
+
+    def _macos_watched_serve(self) -> str:
+        """Start the private daemon through its signed app so macOS attributes TCC grants to
+        ``com.trycua.driver``. LaunchServices returns immediately, so the watchdog follows the pid file
+        written by the daemon instead of ``open``'s short-lived process."""
+        pid_file = shlex.quote(self._file_prefix + ".pid")
+        heartbeat = self._heartbeat
+        stop = self._driver("stop")
+        team_cases = "|".join(CUA_DRIVER_TEAM_IDS)
+        serve_args = shlex.join((
+            "serve", "--no-permissions-gate", "--permission-mode", self._permission_mode,
+            "--pid-file", self._file_prefix + ".pid", "--socket", self._socket,
+        ))
+        return (
+            "driver_path=$(command -v cua-driver) || { echo 'cua-driver is not on PATH'; exit 1; }; "
+            "driver_dir=$(CDPATH= cd -P \"$(dirname \"$driver_path\")\" && pwd) || exit 1; "
+            "case \"$driver_path\" in "
+            "*/CuaDriver.app/Contents/MacOS/cua-driver) "
+            "app=${driver_path%/Contents/MacOS/cua-driver} ;; "
+            "*) app=\"$driver_dir/CuaDriver.app\" ;; esac; "
+            "[ -x \"$app/Contents/MacOS/cua-driver\" ] || "
+            "{ echo 'the selected cua-driver has no adjacent CuaDriver.app'; exit 1; }; "
+            "signature=$(/usr/bin/codesign -dv \"$app\" 2>&1) || "
+            "{ echo 'CuaDriver.app is not code-signed'; exit 1; }; "
+            "identifier=$(printf '%s\\n' \"$signature\" | /usr/bin/sed -n 's/^Identifier=//p' | /usr/bin/head -n 1); "
+            "team=$(printf '%s\\n' \"$signature\" | /usr/bin/sed -n 's/^TeamIdentifier=//p' | /usr/bin/head -n 1); "
+            f"[ \"$identifier\" = {shlex.quote(CUA_DRIVER_BUNDLE_ID)} ] || "
+            f"{{ echo 'expected Identifier={CUA_DRIVER_BUNDLE_ID}'; exit 1; }}; "
+            f"case \"$team\" in {team_cases}) ;; *) echo 'CuaDriver.app has an unrecognised signing team'; exit 1 ;; esac; "
+            f"/usr/bin/open -n -g -a \"$app\" --args {serve_args} || "
+            "{ echo 'could not launch CuaDriver.app'; exit 1; }; "
+            f"for _ in $(seq 1 120); do [ -s {pid_file} ] && break; sleep 0.25; done; "
+            f"d=$(cat {pid_file} 2>/dev/null || true); "
+            f"case \"$d\" in ''|*[!0-9]*) {stop} >/dev/null 2>&1; "
+            "echo 'CuaDriver.app did not publish its daemon pid'; exit 1 ;; esac; "
+            "while kill -0 \"$d\" 2>/dev/null; do sleep 30; "
+            f"if [ ! -e {heartbeat} ] || [ -n \"$(find {heartbeat} -mmin +{_IDLE_EXIT_MIN} 2>/dev/null)\" ]; "
+            f"then {stop} >/dev/null 2>&1; kill \"$d\" 2>/dev/null; fi; done; "
+            f"rm -f {heartbeat} {pid_file}"
+        )
 
     def _driver(self, *args: str) -> str:
         return " ".join(shlex.quote(a) for a in (_DRIVER, *args, "--socket", self._socket))
@@ -188,7 +233,7 @@ class DeviceCuaBackend(CuaDriverBackend):
     """``CuaDriverBackend`` whose driver runs on the user's computer (``_DeviceCuaSession``)."""
 
     def __init__(self, env_for_call: Callable[[], Any], temp_dir: str, permission_mode: str = "standard",
-                 *, windows: bool = False) -> None:
+                 *, windows: bool = False, macos: bool = False) -> None:
         if permission_mode == "bounded":
             raise ValueError("computer_use on the user's computer cannot use the bounded permission mode: its "
                              "capability manifest lives on the agent's machine")
@@ -196,7 +241,7 @@ class DeviceCuaBackend(CuaDriverBackend):
         # agent's side (/yolo) must not lift the driver's own ceilings on someone's personal machine.
         self.permission_mode = permission_mode
         self._embedded_daemon = None
-        self._session = _DeviceCuaSession(env_for_call, temp_dir, "standard", windows=windows)
+        self._session = _DeviceCuaSession(env_for_call, temp_dir, "standard", windows=windows, macos=macos)
         self._clear_active_target()
         self._session_id = f"hermes-{uuid.uuid4().hex[:12]}"
         self._session.set_transport_reset_callback(self._handle_transport_reset)
@@ -225,5 +270,6 @@ def device_backend(device_task: str, permission_mode: str) -> DeviceCuaBackend:
     if route is None:
         raise RuntimeError("the user's computer is not connected to this chat")
     temp_dir = str(route.descriptor.get("temp_dir") or "/tmp")  # no-tmp: ok — the user's computer's temp dir
+    os_name = route.descriptor.get("os")
     return DeviceCuaBackend(lambda: _get_file_ops(device_task).env, temp_dir, permission_mode,
-                            windows=route.descriptor.get("os") == "windows")
+                            windows=os_name == "windows", macos=os_name == "macos")
