@@ -166,6 +166,40 @@ async def test_accepted_stop_cancels_the_turn_and_drops_the_held_text():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("command_name", ["stop", "new", "reset"])
+async def test_accepted_command_signals_the_owner_without_poisoning_its_guard(monkeypatch, command_name):
+    """A successor can start while a command still replies: it must signal the replaced owner
+    guard, not leave its command guard set for the successor's interrupt monitor to consume."""
+    adapter = _Adapter()
+    event = _event(OWNER, f"/{command_name}")
+    key = build_session_key(event.source)
+    owner_guard = asyncio.Event()
+    owner_task = asyncio.create_task(asyncio.Event().wait())
+    adapter._active_sessions[key] = owner_guard
+    adapter._session_tasks[key] = owner_task
+    reply_started, finish_reply = asyncio.Event(), asyncio.Event()
+
+    async def reply_then_wait(_event, *, log_cmd):
+        assert log_cmd == command_name
+        _event.accept_interrupt()
+        await adapter.interrupt_session_activity(key, _event.source.chat_id)
+        reply_started.set()
+        await finish_reply.wait()
+
+    monkeypatch.setattr(adapter, "_dispatch_inline_reply", reply_then_wait)
+    command = asyncio.create_task(adapter._dispatch_active_session_command(event, key, command_name))
+    try:
+        await asyncio.wait_for(reply_started.wait(), 5)
+        assert owner_guard.is_set()
+        assert not adapter.has_pending_interrupt(key)
+    finally:
+        finish_reply.set()
+        await asyncio.gather(command, return_exceptions=True)
+        if not owner_task.done():
+            owner_task.cancel()
+
+
+@pytest.mark.asyncio
 async def test_adapter_without_an_authorization_check_keeps_the_unconditional_cancel():
     adapter, runner, _key, task = await _busy_session(wired=False)
     await adapter.handle_message(_event(STRANGER, "/stop"))

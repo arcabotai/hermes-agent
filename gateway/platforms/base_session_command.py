@@ -27,6 +27,12 @@ def guard_under_commands(guard):
     return guard
 
 
+def signal_owner_guard(guard) -> None:
+    """Signal the processing owner without setting an in-flight command's own guard."""
+    if (owner_guard := guard_under_commands(guard)) is not None:
+        owner_guard.set()
+
+
 def command_in_flight(guard) -> bool:
     """True while *guard* is a command still replying: its own restore settles the session, so a
     stale-lock heal must not clear it (and drop the finished owner's held input) underneath it."""

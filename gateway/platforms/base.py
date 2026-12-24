@@ -3210,8 +3210,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
 
     async def interrupt_session_activity(self, session_key: str, chat_id: str, metadata=None) -> None:
         """Signal the active session loop to stop and clear typing immediately."""
-        if session_key and session_key in self._active_sessions:
-            self._active_sessions[session_key].set()
+        if session_key and (guard := self._active_sessions.get(session_key)) is not None:
+            from gateway.platforms.base_session_command import signal_owner_guard
+            signal_owner_guard(guard)
         await self._stop_typing_quietly(chat_id, metadata)
 
     def register_post_delivery_callback(
@@ -3651,8 +3652,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         from gateway.session_ingress_burst import discard_busy_burst
         discard_busy_burst(self, session_key)
 
-    # ── Session task + guard ownership helpers: paired with the _session_tasks owner map so
-    # reconciliation is deterministic across completion, /stop /new /reset, and stale-lock heal.
+    # ── Session task + guard ownership: paired with _session_tasks for deterministic reconciliation.
 
     def _release_session_guard(self, session_key: str, *, guard: Optional[asyncio.Event] = None) -> None:
         """Release the session guard; with ``guard`` given, only if the entry is still that exact
