@@ -259,6 +259,8 @@ def apply_fallback_chain_to_agent(agent: Any, chain: list | None) -> None:
         unavailable = getattr(agent, "_unavailable_fallback_keys", None)
         if unavailable:
             unavailable.clear()
+        from agent.fallback_cooldown import _clear_fallback_rung_health
+        _clear_fallback_rung_health(agent)
 
 
 def scoped_fallback_chain(

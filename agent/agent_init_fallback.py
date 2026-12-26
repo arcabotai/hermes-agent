@@ -31,6 +31,8 @@ def _init_fallback_chain(agent, fallback_model):
     agent._fallback_chain = _fallback_entries(fallback_model)
     agent._fallback_index = 0
     agent._fallback_activated = getattr(agent, "_fallback_activated", False)
+    agent._fallback_rung_health = getattr(agent, "_fallback_rung_health", {})
+    agent._active_fallback_key = getattr(agent, "_active_fallback_key", None)
     # Legacy attribute kept for backward compat (tests, external callers)
     agent._fallback_model = agent._fallback_chain[0] if agent._fallback_chain else None
     chain = agent._fallback_chain
@@ -82,6 +84,8 @@ def walk_init_fallback_chain(agent, fallback_model, *, primary: Optional[tuple[A
             refused.append((fb_provider, "no usable credentials"))
             continue
         agent._fallback_activated = True
+        from agent.fallback_cooldown import _fallback_rung_key
+        agent._active_fallback_key = _fallback_rung_key(fb)
         # Shown at turn start ("⚠️ Provider fallback: X unavailable; using Y"): the user must see which provider
         # answers. The gateway and TUI replace it with their own when they switched before building the agent.
         agent._pending_fallback_notice = pre_agent_fallback_notice(primary_provider, primary_model, fb_provider, fb["model"])

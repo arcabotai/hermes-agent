@@ -1,5 +1,4 @@
-"""Primary rate-limit cooldown arming and per-session model rejection markers, shared by the
-fallback walk (chat_completion_helpers) and restore_primary_runtime (agent_runtime_helpers)."""
+"""Primary cooldowns, fallback-rung health and per-session model rejection markers."""
 import logging
 import math
 import time
@@ -17,6 +16,97 @@ _RATE_LIMIT_FAILOVER_REASONS = frozenset({FailoverReason.rate_limit, FailoverRea
 # provider again (memory/swap exhaustion on constrained hosts). Rate-limit /
 # billing reasons keep their own longer cooldown.
 _FALLBACK_EXHAUSTED_COOLDOWN_S = 5.0
+
+# A failed fallback route should not be repaid at the head of the chain on every turn. Keep
+# transient route failures out briefly; auth/billing failures need a config change (new credentials,
+# endpoint or model) before another attempt is useful. Request-specific failures deliberately do
+# not appear here: context, payload, format and content-policy failures say nothing about route
+# health. Keys include the endpoint because two named ``custom`` entries may share provider/model
+# text while targeting independent backends.
+_FALLBACK_RUNG_FAILURE_TTLS = {
+    FailoverReason.rate_limit: 600.0,
+    FailoverReason.upstream_rate_limit: 600.0,
+    FailoverReason.overloaded: 300.0,
+    FailoverReason.server_error: 300.0,
+    FailoverReason.timeout: 300.0,
+}
+_FALLBACK_RUNG_STICKY_FAILURES = frozenset({
+    FailoverReason.auth,
+    FailoverReason.auth_permanent,
+    FailoverReason.billing,
+    FailoverReason.model_entitlement,
+})
+
+
+def _fallback_rung_key(entry: dict) -> tuple[str, str, str]:
+    """Stable identity for one configured chain entry."""
+    return (
+        str(entry.get("provider") or "").strip().lower(),
+        str(entry.get("model") or "").strip(),
+        str(entry.get("base_url") or "").strip().rstrip("/"),
+    )
+
+
+def _fallback_rung_health(agent) -> dict:
+    health = getattr(agent, "_fallback_rung_health", None)
+    if not isinstance(health, dict):
+        health = agent._fallback_rung_health = {}
+    return health
+
+
+def _remember_active_fallback_failure(agent, reason: FailoverReason | None) -> None:
+    """Bench the active fallback rung for a route-health failure; primary failures are separate."""
+    key = getattr(agent, "_active_fallback_key", None)
+    if not (isinstance(key, tuple) and len(key) == 3):
+        return
+    if reason in _FALLBACK_RUNG_FAILURE_TTLS:
+        retry_at = hermes_time.deadline_clock() + _FALLBACK_RUNG_FAILURE_TTLS[reason]
+    elif reason in _FALLBACK_RUNG_STICKY_FAILURES:
+        retry_at = None
+    else:
+        return
+    _fallback_rung_health(agent)[key] = (reason, retry_at)
+    logger.info(
+        "Fallback rung benched after %s: %s/%s%s",
+        getattr(reason, "value", reason), key[0], key[1],
+        f" until {retry_at:.1f}" if retry_at is not None else " until fallback config changes",
+    )
+
+
+def _clear_active_fallback_failure(agent) -> None:
+    """A provider response proves the active fallback route is healthy again."""
+    key = getattr(agent, "_active_fallback_key", None)
+    if isinstance(key, tuple):
+        _fallback_rung_health(agent).pop(key, None)
+
+
+def _clear_fallback_rung_health(agent) -> None:
+    """A real chain edit re-admits every route, including sticky auth/billing failures."""
+    _fallback_rung_health(agent).clear()
+
+
+def _fallback_rung_skip_text(agent, entry: dict) -> str | None:
+    """Return user-facing skip detail while the configured rung remains benched."""
+    key = _fallback_rung_key(entry)
+    failure = _fallback_rung_health(agent).get(key)
+    if not (isinstance(failure, tuple) and len(failure) == 2):
+        return None
+    reason, retry_at = failure
+    if retry_at is not None:
+        remaining = retry_at - hermes_time.deadline_clock()
+        if remaining <= 0:
+            _fallback_rung_health(agent).pop(key, None)
+            return None
+        wait = (
+            f"~{max(1, math.ceil(remaining / 60))} min"
+            if remaining >= 60
+            else f"~{max(1, math.ceil(remaining))} s"
+        )
+        suffix = f"retry in {wait}"
+    else:
+        suffix = "until fallback config changes"
+    from agent.fallback_notice import fallback_reason_text
+    return f"{key[1]} via {key[0]} ({fallback_reason_text(reason)}, {suffix})"
 
 
 def _fallback_chain_exhausted(agent, reason: FailoverReason | None) -> bool:

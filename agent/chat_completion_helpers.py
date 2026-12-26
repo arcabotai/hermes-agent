@@ -1752,11 +1752,6 @@ def rewrite_prompt_model_identity(agent, model: str, provider: str) -> None:
     agent._cached_system_prompt = sp
 
 
-def _fallback_entry_key(fb: dict) -> tuple[str, str, str]:
-    return (str(fb.get("provider") or "").strip().lower(), str(fb.get("model") or "").strip(),
-            str(fb.get("base_url") or "").strip().rstrip("/"))
-
-
 def _fallback_entry_unavailable_without_network(agent, fb: dict) -> Optional[str]:
     """Return a skip reason for fallback entries known to be unusable locally."""
     if (fb.get("provider") or "").strip().lower() != "nous":
@@ -1851,23 +1846,6 @@ def _rebind_fallback_credential_pool(agent, fb_provider: str, fb_model: str, pre
                 logger.info("Fallback to %s/%s: attached fallback credential pool", fb_provider, fb_model)
         except Exception as exc:
             logger.debug("Fallback to %s/%s: could not attach credential pool: %s", fb_provider, fb_model, exc)
-
-
-def _log_fallback_activated(agent, reason, old_model, old_provider, fb_model, fb_provider) -> None:
-    """A billing switch is a WARNING naming the profile, both models and the remedy: the gateway
-    persists the turn as a transient failure otherwise, and nothing in the log says the paid
-    model was refused for credits or how to fix it (#115702). Other reasons stay INFO."""
-    if reason != FailoverReason.billing:
-        logger.info("Fallback activated: %s → %s (%s)", old_model, fb_model, fb_provider)
-        return
-    from hermes_constants import get_hermes_home, profile_name_for_home
-    profile = profile_name_for_home(get_hermes_home()) or "default"
-    remedy = "hermes model" if profile == "default" else f"hermes -p {profile} model"
-    logger.warning(
-        "Profile %s: %s via %s refused for billing/credits — using fallback %s via %s. "
-        "Top up credits, or run `%s` to pick a model this account can use.",
-        profile, old_model, old_provider, fb_model, fb_provider, remedy,
-    )
 
 
 def _candidate_pool_exhausted(agent, fb_provider: str, fb_model: str) -> bool:
@@ -1992,23 +1970,30 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     model slug and provider in place so the retry loop continues on the new backend; client
     construction goes through resolve_provider_client (no duplicated provider→key mappings)."""
     from agent.fallback_cooldown import (
-        _arm_rate_limit_cooldown, _fallback_chain_exhausted, switch_deferred_by_reset,
+        _arm_rate_limit_cooldown, _fallback_chain_exhausted, _fallback_rung_key, _fallback_rung_skip_text,
+        _remember_active_fallback_failure, switch_deferred_by_reset,
     )
-    from agent.fallback_notice import announce_fallback_switch, fallback_trigger_text
+    from agent.fallback_notice import _log_fallback_activated, announce_fallback_switch, fallback_trigger_text
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
+    _remember_active_fallback_failure(agent, reason)
     cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
+    health_skips = []
     while True:
         if agent._fallback_index >= len(agent._fallback_chain):
             return _fallback_chain_exhausted(agent, reason)
         fb = agent._fallback_chain[agent._fallback_index]
         agent._fallback_index += 1
-        fb_key = _fallback_entry_key(fb)
+        fb_key = _fallback_rung_key(fb)
         if getattr(agent, "_unavailable_fallback_keys", None) is None:
             agent._unavailable_fallback_keys = set()
         unavailable = agent._unavailable_fallback_keys
         fb_provider = (fb.get("provider") or "").strip().lower()
         fb_model = (fb.get("model") or "").strip()
+        if skip_text := _fallback_rung_skip_text(agent, fb):
+            health_skips.append(skip_text)
+            logger.info("Fallback skip: %s", skip_text)
+            continue
         if _should_skip_fallback_candidate(agent, fb, fb_key, fb_provider, fb_model, unavailable):
             continue
 
@@ -2021,6 +2006,7 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
                 continue
             old_model, old_provider = bound
             fb_model = agent.model  # normalized by the binder
+            agent._active_fallback_key = fb_key
             rewrite_prompt_model_identity(agent, fb_model, fb_provider)
 
             notice = (
@@ -2029,6 +2015,8 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             if cooldown_seconds is not None:
                 remaining = max(0, math.ceil(agent._rate_limited_until - hermes_time.deadline_clock()))
                 notice += f" Primary retry eligible in ~{remaining} s; recovery is not guaranteed."
+            if health_skips:
+                notice += " Skipped: " + "; ".join(health_skips) + "."
             announce_fallback_switch(agent, notice)
             # ``_fallback_activated`` is also reused by `/model --once` restoration; separate
             # provenance so the restore path only emits a recovery notice after a real fallback.

@@ -190,6 +190,8 @@ def check_api_response(
         if _iv.action != "fallthrough":
             return _verdict(_iv.action, _iv.result)
 
+    from agent.fallback_cooldown import _clear_active_fallback_failure
+    _clear_active_fallback_failure(agent)
     agent._turn_received_provider_response = True
     # The route answered: an outage it was parked on is over, even when the answer is a truncated partial or a
     # refusal that continues or returns before normalization (agent/provider_outage_budget.py).
