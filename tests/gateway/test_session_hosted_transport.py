@@ -4,7 +4,7 @@ import hashlib
 import json
 import sqlite3
 import threading
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict
 from types import SimpleNamespace
 
@@ -22,6 +22,53 @@ def _server(home):
                   'capabilities': ['session-authority-v1'], 'api_origin': 'http://127.0.0.1:1',
                   'supervisor': 'none'}
     return GatewayControlServer(home, verb_handlers={'identify': lambda: descriptor})
+
+
+@pytest.mark.parametrize('raw', [
+    b'{bad',
+    b'[]',
+    b'{"ok":true,"protocol":1,"id":1}',
+])
+def test_owner_request_malformed_reply_is_runtime_draining(tmp_path, monkeypatch, raw):
+    from gateway.session_hosted_transport import owner_request
+    from hermes_cli import gateway_runtime
+    from hermes_cli import gateway_runtime_discovery
+    from persistence.core.errors import AuthorityRefusal
+
+    endpoint = SimpleNamespace(profile_id=str(tmp_path))
+    monkeypatch.setattr(gateway_runtime, 'discover_gateway_endpoint',
+                        lambda *args, **kwargs: SimpleNamespace(state='ready', endpoint=endpoint))
+    monkeypatch.setattr(gateway_runtime, 'control_home_for', lambda home, _endpoint: home)
+    peer = SimpleNamespace(
+        sendall=lambda _request: None,
+        settimeout=lambda _timeout: None,
+        recv=lambda _size: raw + b'\n',
+    )
+    monkeypatch.setattr(gateway_runtime_discovery, 'connect_private',
+                        lambda *args, **kwargs: nullcontext(peer))
+
+    with pytest.raises(AuthorityRefusal, match='runtime_draining'):
+        owner_request(tmp_path, 'hosted-producer', {})
+
+
+def test_owner_request_preserves_list_result(tmp_path, monkeypatch):
+    from gateway.session_hosted_transport import owner_request
+    from hermes_cli import gateway_runtime
+    from hermes_cli import gateway_runtime_discovery
+
+    endpoint = SimpleNamespace(profile_id=str(tmp_path))
+    monkeypatch.setattr(gateway_runtime, 'discover_gateway_endpoint',
+                        lambda *args, **kwargs: SimpleNamespace(state='ready', endpoint=endpoint))
+    monkeypatch.setattr(gateway_runtime, 'control_home_for', lambda home, _endpoint: home)
+    peer = SimpleNamespace(
+        sendall=lambda _request: None,
+        settimeout=lambda _timeout: None,
+        recv=lambda _size: b'{"ok":true,"protocol":1,"id":1,"result":[]}\n',
+    )
+    monkeypatch.setattr(gateway_runtime_discovery, 'connect_private',
+                        lambda *args, **kwargs: nullcontext(peer))
+
+    assert owner_request(tmp_path, 'hosted-producer', {}) == []
 
 
 def test_authenticated_owner_transport_rechecks_source_and_cold_binding(hosted_owner, tmp_path):
